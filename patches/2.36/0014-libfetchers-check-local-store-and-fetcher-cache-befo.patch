@@ -1,0 +1,200 @@
+From d22cc8af527b28252bf1375500975bcf9f000c86 Mon Sep 17 00:00:00 2001
+From: ElXreno <elxreno@gmail.com>
+Date: Sun, 29 Nov 2026 22:09:28 +0300
+Subject: [PATCH] libfetchers: check local store and fetcher cache before
+ remote substitution
+
+---
+ src/libfetchers/fetchers.cc                   | 55 ++++++++++++-------
+ src/libfetchers/github.cc                     | 34 ++++++++++++
+ .../include/nix/fetchers/fetchers.hh          |  6 ++
+ src/libfetchers/tarball.cc                    | 37 +++++++++++++
+ 4 files changed, 113 insertions(+), 19 deletions(-)
+
+diff --git a/src/libfetchers/fetchers.cc b/src/libfetchers/fetchers.cc
+index 7e81b24ae..d7d0665f3 100644
+--- a/src/libfetchers/fetchers.cc
++++ b/src/libfetchers/fetchers.cc
+@@ -332,33 +332,50 @@ std::pair<ref<SourceAccessor>, Input> Input::getAccessorUnchecked(const Settings
+        FIXME: substituting may be slower than fetching normally,
+        e.g. for fetchers like Git that are incremental!
+     */
+-    if (isFinal() && getNarHash()) {
+-        try {
+-            auto storePath = computeStorePath(store);
++    auto tryStoreAccessor = [&](const StorePath & storePath) -> std::pair<ref<SourceAccessor>, Input> {
++        debug("using substituted/cached input '%s' in '%s'", to_string(), store.printStorePath(storePath));
++
++        auto accessor = store.requireStoreObjectAccessor(storePath);
+ 
+-            store.addTempRoot(storePath);
++        accessor->fingerprint = getFingerprint(store);
+ 
+-            store.getBuilder()->ensurePath(storePath);
++        if (accessor->fingerprint) {
++            settings.getCache()->upsert(
++                makeSourcePathToHashCacheKey(
++                    *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root),
++                {{"hash", store.queryPathInfo(storePath)->narHash.to_string(HashFormat::SRI, true)}});
++        }
+ 
+-            debug("using substituted/cached input '%s' in '%s'", to_string(), store.printStorePath(storePath));
++        accessor->setPathDisplay("«" + to_string() + "»");
+ 
+-            auto accessor = store.requireStoreObjectAccessor(storePath);
++        return {accessor, *this};
++    };
+ 
+-            accessor->fingerprint = getFingerprint(store);
++    std::optional<StorePath> finalStorePath;
++    if (isFinal() && getNarHash()) {
++        try {
++            finalStorePath = computeStorePath(store);
+ 
+-            // Store a cache entry for the substituted tree so later fetches
+-            // can reuse the existing nar instead of copying the unpacked
+-            // input back into the store on every evaluation.
+-            if (accessor->fingerprint) {
+-                settings.getCache()->upsert(
+-                    makeSourcePathToHashCacheKey(
+-                        *accessor->fingerprint, ContentAddressMethod::Raw::NixArchive, CanonPath::root),
+-                    {{"hash", store.queryPathInfo(storePath)->narHash.to_string(HashFormat::SRI, true)}});
+-            }
++            if (store.addTempRootAndIsValidPath(*finalStorePath))
++                return tryStoreAccessor(*finalStorePath);
++        } catch (Error & e) {
++            debug("local store lookup of input '%s' failed: %s", to_string(), e.what());
++        }
++    }
+ 
+-            accessor->setPathDisplay("«" + to_string() + "»");
++    if (auto cached = scheme->getCachedAccessor(settings, store, *this)) {
++        auto & [accessor, result] = *cached;
++        if (!accessor->fingerprint)
++            accessor->fingerprint = result.getFingerprint(store);
++        else
++            result.cachedFingerprint = accessor->fingerprint;
++        return std::move(*cached);
++    }
+ 
+-            return {accessor, *this};
++    if (finalStorePath) {
++        try {
++            store.getBuilder()->ensurePath(*finalStorePath);
++            return tryStoreAccessor(*finalStorePath);
+         } catch (Error & e) {
+             debug("substitution of input '%s' failed: %s", to_string(), e.what());
+         }
+diff --git a/src/libfetchers/github.cc b/src/libfetchers/github.cc
+index 18d15c7b9..d0a568f66 100644
+--- a/src/libfetchers/github.cc
++++ b/src/libfetchers/github.cc
+@@ -332,6 +332,40 @@ struct GitArchiveInputScheme : InputScheme
+         return {std::move(input), tarballInfo};
+     }
+ 
++    std::optional<std::pair<ref<SourceAccessor>, Input>>
++    getCachedAccessor(const Settings & settings, Store & store, const Input & _input) const override
++    {
++        auto rev = _input.getRev();
++        if (!rev)
++            return std::nullopt;
++
++        auto cache = settings.getCache();
++        Cache::Key treeHashKey{"gitRevToTreeHash", {{"rev", rev->gitRev()}}};
++        Cache::Key lastModifiedKey{"gitRevToLastModified", {{"rev", rev->gitRev()}}};
++
++        auto treeHashAttrs = cache->lookup(treeHashKey);
++        if (!treeHashAttrs)
++            return std::nullopt;
++        auto lastModifiedAttrs = cache->lookup(lastModifiedKey);
++        if (!lastModifiedAttrs)
++            return std::nullopt;
++
++        auto treeHash = getRevAttr(*treeHashAttrs, "treeHash");
++        auto lastModified = getIntAttr(*lastModifiedAttrs, "lastModified");
++        auto tarballCache = settings.getTarballCache();
++        if (!tarballCache->hasObject(treeHash))
++            return std::nullopt;
++
++        auto input(_input);
++        input.attrs.erase("ref");
++        input.attrs.insert_or_assign("rev", rev->gitRev());
++        input.attrs.insert_or_assign("lastModified", uint64_t(lastModified));
++
++        auto accessor = tarballCache->getAccessor(treeHash, {}, "«" + input.to_string() + "»");
++
++        return std::pair{accessor, std::move(input)};
++    }
++
+     std::pair<ref<SourceAccessor>, Input>
+     getAccessor(const Settings & settings, Store & store, const Input & _input) const override
+     {
+diff --git a/src/libfetchers/include/nix/fetchers/fetchers.hh b/src/libfetchers/include/nix/fetchers/fetchers.hh
+index df288a5cb..c33f9a8a6 100644
+--- a/src/libfetchers/include/nix/fetchers/fetchers.hh
++++ b/src/libfetchers/include/nix/fetchers/fetchers.hh
+@@ -281,6 +281,12 @@ struct InputScheme
+     {
+         return {};
+     }
++
++    virtual std::optional<std::pair<ref<SourceAccessor>, Input>>
++    getCachedAccessor(const Settings & settings, Store & store, const Input & input) const
++    {
++        return std::nullopt;
++    }
+ };
+ 
+ void registerInputScheme(std::shared_ptr<InputScheme> && fetcher);
+diff --git a/src/libfetchers/tarball.cc b/src/libfetchers/tarball.cc
+index 133db7acb..acf640432 100644
+--- a/src/libfetchers/tarball.cc
++++ b/src/libfetchers/tarball.cc
+@@ -489,6 +489,43 @@ struct TarballInputScheme : CurlInputScheme
+                                                : (requireTree || hasTarballExtension(url)));
+     }
+ 
++    std::optional<std::pair<ref<SourceAccessor>, Input>>
++    getCachedAccessor(const Settings & settings, Store & store, const Input & _input) const override
++    {
++        auto urlS = getStrAttr(_input.attrs, "url");
++        Cache::Key cacheKey{"tarball", {{"url", urlS}}};
++        auto cached = settings.getCache()->lookupExpired(cacheKey);
++        if (!cached || (cached->expired && !_input.getNarHash()))
++            return std::nullopt;
++
++        auto treeHash = getRevAttr(cached->value, "treeHash");
++        auto tarballCache = settings.getTarballCache();
++        if (!tarballCache->hasObject(treeHash))
++            return std::nullopt;
++
++        auto narHash = tarballCache->treeHashToNarHash(settings, treeHash);
++        if (auto expected = _input.getNarHash(); cached->expired && expected && *expected != narHash)
++            return std::nullopt;
++
++        auto input(_input);
++        if (auto immutableUrl = maybeGetStrAttr(cached->value, "immutableUrl")) {
++            auto immutableInput = Input::fromURL(*immutableUrl);
++            if (immutableInput.getType() != "tarball")
++                return std::nullopt;
++            input = immutableInput;
++        }
++
++        auto lastModified = getIntAttr(cached->value, "lastModified");
++        if (lastModified && !input.attrs.contains("lastModified"))
++            input.attrs.insert_or_assign("lastModified", uint64_t(lastModified));
++
++        input.attrs.insert_or_assign("narHash", narHash.to_string(HashFormat::SRI, true));
++
++        auto accessor = tarballCache->getAccessor(treeHash, {}, "«" + input.to_string() + "»");
++
++        return std::pair{accessor, std::move(input)};
++    }
++
+     std::pair<ref<SourceAccessor>, Input>
+     getAccessor(const Settings & settings, Store & store, const Input & _input) const override
+     {
+-- 
+2.56.1
+

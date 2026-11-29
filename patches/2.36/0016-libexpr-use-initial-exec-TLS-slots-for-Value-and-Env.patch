@@ -1,0 +1,162 @@
+From d9318404542b5c6dbd269a4f80b0599a3c69c651 Mon Sep 17 00:00:00 2001
+From: ElXreno <elxreno@gmail.com>
+Date: Sun, 29 Nov 2026 22:11:56 +0300
+Subject: [PATCH] libexpr: use initial-exec TLS slots for Value and Env
+ allocation caches
+
+---
+ src/libexpr/eval.cc                         | 55 +++++++++++++++++++
+ src/libexpr/include/nix/expr/eval-inline.hh | 58 +++++++++------------
+ 2 files changed, 81 insertions(+), 32 deletions(-)
+
+diff --git a/src/libexpr/eval.cc b/src/libexpr/eval.cc
+index 79f8f68a6..c46df84f1 100644
+--- a/src/libexpr/eval.cc
++++ b/src/libexpr/eval.cc
+@@ -58,6 +58,61 @@ using json = nlohmann::json;
+ 
+ namespace nix {
+ 
++#if NIX_USE_BOEHMGC
++namespace detail {
++
++[[gnu::tls_model("initial-exec")]] thread_local void ** valueAllocCacheSlot = nullptr;
++[[gnu::tls_model("initial-exec")]] thread_local void ** env1AllocCacheSlot = nullptr;
++
++namespace {
++struct AllocCacheHolder
++{
++    void **& slot;
++    std::shared_ptr<void *> ptr;
++    explicit AllocCacheHolder(void **& s)
++        : slot(s)
++        , ptr(std::allocate_shared<void *>(traceable_allocator<void *>(), nullptr))
++    {
++        slot = ptr.get();
++    }
++    ~AllocCacheHolder()
++    {
++        slot = nullptr;
++    }
++};
++} // namespace
++
++[[gnu::noinline]]
++void * refillValueAllocCache()
++{
++    static thread_local AllocCacheHolder holder{valueAllocCacheSlot};
++    void ** slot = holder.ptr.get();
++    void * list = GC_malloc_many(sizeof(Value));
++    if (!list)
++        throw std::bad_alloc();
++    void * p = list;
++    *slot = GC_NEXT(p);
++    GC_NEXT(p) = nullptr;
++    return p;
++}
++
++[[gnu::noinline]]
++void * refillEnv1AllocCache()
++{
++    static thread_local AllocCacheHolder holder{env1AllocCacheSlot};
++    void ** slot = holder.ptr.get();
++    void * list = GC_malloc_many(sizeof(Env) + sizeof(Value *));
++    if (!list)
++        throw std::bad_alloc();
++    void * p = list;
++    *slot = GC_NEXT(p);
++    GC_NEXT(p) = nullptr;
++    return p;
++}
++
++} // namespace detail
++#endif
++
+ /**
+  * Just for doc strings. Not for regular string values.
+  */
+diff --git a/src/libexpr/include/nix/expr/eval-inline.hh b/src/libexpr/include/nix/expr/eval-inline.hh
+index b50c9c82e..31bece98e 100644
+--- a/src/libexpr/include/nix/expr/eval-inline.hh
++++ b/src/libexpr/include/nix/expr/eval-inline.hh
+@@ -72,30 +72,30 @@ inline void * EvalMemory::allocBytesAtomic(size_t count)
+     return allocBytesAtomic(detail::checkedAllocSize<T, N>(count));
+ }
+ 
++#if NIX_USE_BOEHMGC
++namespace detail {
++
++[[gnu::tls_model("initial-exec")]] extern thread_local void ** valueAllocCacheSlot;
++[[gnu::tls_model("initial-exec")]] extern thread_local void ** env1AllocCacheSlot;
++
++[[gnu::noinline]] void * refillValueAllocCache();
++[[gnu::noinline]] void * refillEnv1AllocCache();
++
++} // namespace detail
++#endif
++
+ [[gnu::always_inline]]
+ Value * EvalMemory::allocValue()
+ {
+ #if NIX_USE_BOEHMGC
+-    /* Allocation cache for GC'd Value objects. Boehm GC is already a global resource, so thread_local is
+-       a natural solution. Multiple EvalState instances on the same thread will reuse the same cache. */
+-    static thread_local std::shared_ptr<void *> valueAllocCache{
+-        std::allocate_shared<void *>(traceable_allocator<void *>(), nullptr)};
+-
+-    /* We use the boehm batch allocator to speed up allocations of Values (of which there are many).
+-       GC_malloc_many returns a linked list of objects of the given size, where the first word
+-       of each object is also the pointer to the next object in the list. This also means that we
+-       have to explicitly clear the first word of every object we take. */
+-    if (!*valueAllocCache) {
+-        *valueAllocCache = GC_malloc_many(sizeof(Value));
+-        if (!*valueAllocCache)
+-            throw std::bad_alloc();
++    void ** slot = detail::valueAllocCacheSlot;
++    void * p = slot ? *slot : nullptr;
++    if (!p) [[unlikely]] {
++        p = detail::refillValueAllocCache();
++    } else {
++        *slot = GC_NEXT(p);
++        GC_NEXT(p) = nullptr;
+     }
+-
+-    /* GC_NEXT is a convenience macro for accessing the first word of an object.
+-       Take the first list item, advance the list to the next item, and clear the next pointer. */
+-    void * p = *valueAllocCache;
+-    *valueAllocCache = GC_NEXT(p);
+-    GC_NEXT(p) = nullptr;
+ #else
+     void * p = allocBytes(sizeof(Value));
+ #endif
+@@ -114,20 +114,14 @@ Env & EvalMemory::allocEnv(size_t size)
+ 
+ #if NIX_USE_BOEHMGC
+     if (size == 1) {
+-        /* Allocation cache for size-1 Env objects. Boehm GC is already a global resource, so thread_local is
+-           a natural solution. Multiple EvalState instances on the same thread will reuse the same cache. */
+-        static thread_local std::shared_ptr<void *> env1AllocCache{
+-            std::allocate_shared<void *>(traceable_allocator<void *>(), nullptr)};
+-        /* see allocValue for explanations. */
+-        if (!*env1AllocCache) {
+-            *env1AllocCache = GC_malloc_many(sizeof(Env) + sizeof(Value *));
+-            if (!*env1AllocCache)
+-                throw std::bad_alloc();
++        void ** slot = detail::env1AllocCacheSlot;
++        void * p = slot ? *slot : nullptr;
++        if (!p) [[unlikely]] {
++            p = detail::refillEnv1AllocCache();
++        } else {
++            *slot = GC_NEXT(p);
++            GC_NEXT(p) = nullptr;
+         }
+-
+-        void * p = *env1AllocCache;
+-        *env1AllocCache = GC_NEXT(p);
+-        GC_NEXT(p) = nullptr;
+         env = (Env *) p;
+     } else
+ #endif
+-- 
+2.56.1
+

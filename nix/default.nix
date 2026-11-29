@@ -14,12 +14,16 @@ let
 
   patchDirFor = nix: root + "/patches/${lib.versions.majorMinor nix.version}";
 
-  patchable = lib.filter (nix: builtins.pathExists (patchDirFor nix)) (
-    lib.unique [
-      latest
-      stable
-    ]
-  );
+  versions =
+    if latest.version == stable.version then
+      [ latest ]
+    else
+      [
+        latest
+        stable
+      ];
+
+  patchable = lib.filter (nix: builtins.pathExists (patchDirFor nix)) versions;
 
   upstreamPatches = {
     "2.35" = [
@@ -77,6 +81,10 @@ let
         _: _: {
           boehmgc = pkgs.nixDependencies.boehmgc.overrideAttrs (prevAttrs: {
             patches = (prevAttrs.patches or [ ]) ++ [ (root + "/patches/boehmgc/madvise-hugepage.patch") ];
+            env = (prevAttrs.env or { }) // {
+              NIX_CFLAGS_COMPILE =
+                toString (prevAttrs.env.NIX_CFLAGS_COMPILE or "") + " -ftls-model=initial-exec";
+            };
           });
         }
       );

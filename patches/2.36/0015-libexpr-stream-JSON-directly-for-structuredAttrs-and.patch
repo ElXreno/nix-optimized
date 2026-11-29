@@ -1,0 +1,421 @@
+From a6aaf5938673c431f3237bb1cb755714ea133775 Mon Sep 17 00:00:00 2001
+From: ElXreno <elxreno@gmail.com>
+Date: Sun, 29 Nov 2026 22:11:27 +0300
+Subject: [PATCH] libexpr: stream JSON directly for structuredAttrs and
+ builtins.toJSON
+
+---
+ src/libexpr/include/nix/expr/value-to-json.hh |  11 ++
+ src/libexpr/primops.cc                        |  55 ++++--
+ src/libexpr/value-to-json.cc                  | 168 +++++++++++++++++-
+ src/libstore/derivation/aterm.cc              |  58 +++++-
+ 4 files changed, 267 insertions(+), 25 deletions(-)
+
+diff --git a/src/libexpr/include/nix/expr/value-to-json.hh b/src/libexpr/include/nix/expr/value-to-json.hh
+index b19c16726..beb2b96a9 100644
+--- a/src/libexpr/include/nix/expr/value-to-json.hh
++++ b/src/libexpr/include/nix/expr/value-to-json.hh
+@@ -22,6 +22,17 @@ void printValueAsJSON(
+     NixStringContext & context,
+     bool copyToStore = true);
+ 
++void appendJSONString(std::string_view s, std::string & out);
++
++void appendValueAsJSON(
++    EvalState & state,
++    bool strict,
++    Value & v,
++    const PosIdx pos,
++    std::string & out,
++    NixStringContext & context,
++    bool copyToStore = true);
++
+ MakeError(JSONSerializationError, Error);
+ 
+ } // namespace nix
+diff --git a/src/libexpr/primops.cc b/src/libexpr/primops.cc
+index dfe4a5ef2..227fe1e22 100644
+--- a/src/libexpr/primops.cc
++++ b/src/libexpr/primops.cc
+@@ -1475,9 +1475,14 @@ static std::optional<Hash> derivationStrictMemoKey(const Derivation & drv)
+         }
+     }
+     if (drv.structuredAttrs) {
+-        auto [jsonName, jsonValue] = drv.structuredAttrs->unparse();
+-        put(jsonName);
+-        put(jsonValue);
++        if (drv.structuredAttrs->verbatim) {
++            put(StructuredAttrs::envVarName);
++            put(*drv.structuredAttrs->verbatim);
++        } else {
++            auto [jsonName, jsonValue] = drv.structuredAttrs->unparse();
++            put(jsonName);
++            put(jsonValue);
++        }
+     } else
+         put("");
+     return sink.finish().hash;
+@@ -1566,9 +1571,9 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+ {
+     checkDerivationName(state, drvName);
+ 
+-    /* Check whether attributes should be passed as a JSON file. */
+-    using nlohmann::json;
+-    std::optional<StructuredAttrs> jsonObject;
++    bool useStructuredAttrs = false;
++    std::string structuredJson;
++    bool firstStructuredAttr = true;
+     auto pos = v.determinePos(noPos);
+     auto attr = attrs->get(state.s.structuredAttrs);
+     if (attr
+@@ -1576,8 +1581,11 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+             *attr->value,
+             pos,
+             "while evaluating the `__structuredAttrs` "
+-            "attribute passed to builtins.derivationStrict"))
+-        jsonObject = StructuredAttrs{};
++            "attribute passed to builtins.derivationStrict")) {
++        useStructuredAttrs = true;
++        structuredJson.reserve(4096);
++        structuredJson.push_back('{');
++    }
+ 
+     /* Check whether null attributes should be ignored. */
+     bool ignoreNulls = false;
+@@ -1700,12 +1708,17 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+                the environment. */
+             default:
+ 
+-                if (jsonObject) {
++                if (useStructuredAttrs) {
+ 
+                     if (i->name == state.s.structuredAttrs)
+                         continue;
+ 
+-                    jsonObject->structuredAttrs.emplace(key, printValueAsJSON(state, true, *i->value, pos, context));
++                    if (!firstStructuredAttr)
++                        structuredJson.push_back(',');
++                    firstStructuredAttr = false;
++                    appendJSONString(key, structuredJson);
++                    structuredJson.push_back(':');
++                    appendValueAsJSON(state, true, *i->value, pos, structuredJson, context);
+ 
+                     switch (i->name.getId()) {
+                     case EvalState::s.builder.getId():
+@@ -1832,11 +1845,14 @@ static void derivationStrictInternal(EvalState & state, std::string_view drvName
+         }
+     }
+ 
+-    if (jsonObject) {
+-        /* The only other way `drv.structuredAttrs` can be set is when
+-           `jsonObject` is not set. */
++    if (useStructuredAttrs) {
+         assert(!drv.structuredAttrs);
+-        drv.structuredAttrs = std::move(*jsonObject);
++        structuredJson.push_back('}');
++        drv.structuredAttrs = StructuredAttrs{
++            .structuredAttrs = {},
++            .verbatim = std::move(structuredJson),
++            .unparsedCache = {},
++        };
+     }
+ 
+     /* Everything in the context of the strings in the derivation
+@@ -2787,10 +2803,15 @@ static RegisterPrimOp primop_toXML({
+    represented (e.g., functions). */
+ static void prim_toJSON(EvalState & state, CallSite callSite, Value * const * args, Value & v)
+ {
+-    std::ostringstream out;
++    std::string out;
++    out.reserve(256);
+     NixStringContext context;
+-    printValueAsJSON(state, true, *args[0], noPos, out, context);
+-    v.mkString(out.view(), context, state.mem);
++    try {
++        appendValueAsJSON(state, true, *args[0], noPos, out, context);
++    } catch (nlohmann::json::exception & e) {
++        throw JSONSerializationError("JSON serialization error: %s", e.what());
++    }
++    v.mkString(out, context, state.mem);
+ }
+ 
+ static RegisterPrimOp primop_toJSON({
+diff --git a/src/libexpr/value-to-json.cc b/src/libexpr/value-to-json.cc
+index 537e59a68..ce8ec5e34 100644
+--- a/src/libexpr/value-to-json.cc
++++ b/src/libexpr/value-to-json.cc
+@@ -3,6 +3,7 @@
+ #include "nix/store/store-api.hh"
+ #include "nix/util/signals.hh"
+ 
++#include <charconv>
+ #include <cstdlib>
+ #include <nlohmann/json.hpp>
+ 
+@@ -112,6 +113,168 @@ json printValueAsJSON(
+ 
+ void JSONSerializationError::anchor() {}
+ 
++void appendJSONString(std::string_view s, std::string & out)
++{
++    const size_t outBase = out.size();
++    const char * data = s.data();
++    const size_t len = s.size();
++    out.push_back('"');
++    size_t start = 0;
++    for (size_t i = 0; i < len; ++i) {
++        unsigned char c = static_cast<unsigned char>(data[i]);
++        if (c >= 0x20 && c < 0x80 && c != '"' && c != '\\')
++            continue;
++        if (c >= 0x80) {
++            out.resize(outBase);
++            out.append(json(s).dump());
++            return;
++        }
++        if (i > start)
++            out.append(data + start, i - start);
++        switch (c) {
++        case '"':
++            out.append("\\\"", 2);
++            break;
++        case '\\':
++            out.append("\\\\", 2);
++            break;
++        case '\b':
++            out.append("\\b", 2);
++            break;
++        case '\f':
++            out.append("\\f", 2);
++            break;
++        case '\n':
++            out.append("\\n", 2);
++            break;
++        case '\r':
++            out.append("\\r", 2);
++            break;
++        case '\t':
++            out.append("\\t", 2);
++            break;
++        default: {
++            static constexpr char hex[] = "0123456789abcdef";
++            char esc[6] = {'\\', 'u', '0', '0', hex[c >> 4], hex[c & 0xf]};
++            out.append(esc, 6);
++            break;
++        }
++        }
++        start = i + 1;
++    }
++    if (len > start)
++        out.append(data + start, len - start);
++    out.push_back('"');
++}
++
++void appendValueAsJSON(
++    EvalState & state,
++    bool strict,
++    Value & v,
++    const PosIdx pos,
++    std::string & out,
++    NixStringContext & context,
++    bool copyToStore)
++{
++    checkInterrupt();
++
++    auto _level = state.addCallDepth(pos);
++
++    if (strict)
++        state.forceValue(v, pos);
++
++    switch (v.type()) {
++
++    case nInt: {
++        char buf[32];
++        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v.integer().value);
++        out.append(buf, ptr - buf);
++        break;
++    }
++
++    case nBool:
++        if (v.boolean())
++            out.append("true", 4);
++        else
++            out.append("false", 5);
++        break;
++
++    case nString:
++        copyContext(v, context);
++        appendJSONString(v.string_view(), out);
++        break;
++
++    case nPath:
++        if (copyToStore)
++            appendJSONString(state.store->printStorePath(state.copyPathToStore(context, v.path())), out);
++        else
++            appendJSONString(v.path().path.abs(), out);
++        break;
++
++    case nNull:
++        out.append("null", 4);
++        break;
++
++    case nAttrs:
++        state.peelToStringOutPath(pos, v, /*checkToStringReturn=*/true, [&](Value * peeled, bool cameThroughToString) {
++            if (peeled->type() != nAttrs) {
++                auto copyToStore2 = copyToStore && !cameThroughToString;
++                appendValueAsJSON(state, strict, *peeled, pos, out, context, copyToStore2);
++                return;
++            }
++            out.push_back('{');
++            bool first = true;
++            for (auto & a : peeled->attrs()->lexicographicOrder(state.symbols)) {
++                if (!first)
++                    out.push_back(',');
++                first = false;
++                auto key = state.symbols[a->name];
++                appendJSONString(key, out);
++                out.push_back(':');
++                try {
++                    appendValueAsJSON(state, strict, *a->value, a->pos, out, context, copyToStore);
++                } catch (Error & e) {
++                    e.addTrace(state.positions[a->pos], HintFmt("while evaluating attribute '%1%'", key));
++                    throw;
++                }
++            }
++            out.push_back('}');
++        });
++        break;
++
++    case nList: {
++        out.push_back('[');
++        int i = 0;
++        for (auto elem : v.listView()) {
++            if (i > 0)
++                out.push_back(',');
++            try {
++                appendValueAsJSON(state, strict, *elem, pos, out, context, copyToStore);
++            } catch (Error & e) {
++                e.addTrace(state.positions[pos], HintFmt("while evaluating list element at index %1%", i));
++                throw;
++            }
++            i++;
++        }
++        out.push_back(']');
++        break;
++    }
++
++    case nExternal:
++        out.append(v.external()->printValueAsJSON(state, strict, context, copyToStore).dump());
++        break;
++
++    case nFloat:
++        out.append(json(v.fpoint()).dump());
++        break;
++
++    case nThunk:
++    case nFailed:
++    case nFunction:
++        state.error<TypeError>("cannot convert %1% to JSON", showType(v)).atPos(v.determinePos(pos)).debugThrow();
++    }
++}
++
+ void printValueAsJSON(
+     EvalState & state,
+     bool strict,
+@@ -122,7 +285,10 @@ void printValueAsJSON(
+     bool copyToStore)
+ {
+     try {
+-        str << printValueAsJSON(state, strict, v, pos, context, copyToStore);
++        std::string buf;
++        buf.reserve(256);
++        appendValueAsJSON(state, strict, v, pos, buf, context, copyToStore);
++        str.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+     } catch (nlohmann::json::exception & e) {
+         throw JSONSerializationError("JSON serialization error: %s", e.what());
+     }
+diff --git a/src/libstore/derivation/aterm.cc b/src/libstore/derivation/aterm.cc
+index 87bd34f87..66e13db74 100644
+--- a/src/libstore/derivation/aterm.cc
++++ b/src/libstore/derivation/aterm.cc
+@@ -853,9 +853,37 @@ std::string unparse(const Derivation<Inputs, Out> & drv, const StoreDirConfig &
+ 
+     StructuredAttrs::checkKeyNotInUse(drv.env);
+     if (drv.structuredAttrs) {
+-        StringPairs scratch = drv.env;
+-        scratch.insert(drv.structuredAttrs->unparse());
+-        unparseEnv(scratch);
++        std::string ownedJson;
++        std::string_view jsonVal;
++        if (drv.structuredAttrs->verbatim) {
++            jsonVal = *drv.structuredAttrs->verbatim;
++        } else {
++            ownedJson = drv.structuredAttrs->unparse().second;
++            jsonVal = ownedJson;
++        }
++        s += '[';
++        bool first = true;
++        bool emittedJson = false;
++        auto emit = [&](std::string_view k, std::string_view v) {
++            if (!first)
++                s += ',';
++            first = false;
++            s += '(';
++            printString(s, k);
++            s += ',';
++            printString(s, v);
++            s += ')';
++        };
++        for (auto & [k, v] : drv.env) {
++            if (!emittedJson && StructuredAttrs::envVarName < k) {
++                emit(StructuredAttrs::envVarName, jsonVal);
++                emittedJson = true;
++            }
++            emit(k, v);
++        }
++        if (!emittedJson)
++            emit(StructuredAttrs::envVarName, jsonVal);
++        s += ']';
+     } else {
+         unparseEnv(drv.env);
+     }
+@@ -956,7 +984,7 @@ void write(Sink & out, const StoreDirConfig & store, const Basic & drv)
+     CommonProto::write(store, CommonProto::WriteConn{.to = out}, drv.inputs);
+     out << drv.platform << drv.builder << drv.args;
+ 
+-    auto writeEnv = [&](const StringPairs atermEnv) {
++    auto writeEnv = [&](const StringPairs & atermEnv) {
+         out << atermEnv.size();
+         for (auto & [k, v] : atermEnv)
+             out << k << v;
+@@ -964,9 +992,25 @@ void write(Sink & out, const StoreDirConfig & store, const Basic & drv)
+ 
+     StructuredAttrs::checkKeyNotInUse(drv.env);
+     if (drv.structuredAttrs) {
+-        StringPairs scratch = drv.env;
+-        scratch.insert(drv.structuredAttrs->unparse());
+-        writeEnv(scratch);
++        std::string ownedJson;
++        std::string_view jsonVal;
++        if (drv.structuredAttrs->verbatim) {
++            jsonVal = *drv.structuredAttrs->verbatim;
++        } else {
++            ownedJson = drv.structuredAttrs->unparse().second;
++            jsonVal = ownedJson;
++        }
++        out << (drv.env.size() + 1);
++        bool emittedJson = false;
++        for (auto & [k, v] : drv.env) {
++            if (!emittedJson && StructuredAttrs::envVarName < k) {
++                out << StructuredAttrs::envVarName << jsonVal;
++                emittedJson = true;
++            }
++            out << k << v;
++        }
++        if (!emittedJson)
++            out << StructuredAttrs::envVarName << jsonVal;
+     } else {
+         writeEnv(drv.env);
+     }
+-- 
+2.56.1
+

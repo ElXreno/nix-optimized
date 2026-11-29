@@ -1,0 +1,741 @@
+From 2b3b0beb185c502c0c4f1d88f2e599e3798fcd3f Mon Sep 17 00:00:00 2001
+From: ElXreno <elxreno@gmail.com>
+Date: Sun, 29 Nov 2026 22:14:23 +0300
+Subject: [PATCH 17/18] libstore: batch writeDerivation checks on RemoteStore
+
+---
+ src/libexpr/eval.cc                           |   8 +-
+ src/libexpr/paths.cc                          |   1 +
+ src/libstore-c/nix_api_store.cc               |   1 +
+ src/libstore/derivations.cc                   |  25 +-
+ src/libstore/include/nix/store/derivations.hh |  10 +
+ .../include/nix/store/remote-store.hh         |   6 +
+ src/libstore/include/nix/store/store-api.hh   |   2 +
+ src/libstore/remote-store.cc                  | 335 +++++++++++++++++-
+ src/libstore/store-api.cc                     |   2 +
+ src/nix/derivation-add.cc                     |   1 +
+ src/nix/eval.cc                               |   6 +-
+ src/nix/nix-instantiate/nix-instantiate.cc    |  32 +-
+ 12 files changed, 386 insertions(+), 43 deletions(-)
+
+diff --git a/src/libexpr/eval.cc b/src/libexpr/eval.cc
+index c46df84f1..51fedbeee 100644
+--- a/src/libexpr/eval.cc
++++ b/src/libexpr/eval.cc
+@@ -452,7 +452,13 @@ EvalState::EvalState(
+     }
+ }
+ 
+-EvalState::~EvalState() {}
++EvalState::~EvalState()
++{
++    try {
++        store->flushPendingDerivations();
++    } catch (...) {
++    }
++}
+ 
+ void EvalState::allowPathLegacy(const std::string & path)
+ {
+diff --git a/src/libexpr/paths.cc b/src/libexpr/paths.cc
+index 4ceab2b4d..f9b1fa810 100644
+--- a/src/libexpr/paths.cc
++++ b/src/libexpr/paths.cc
+@@ -54,6 +54,7 @@ void EvalState::ensureLazyPathCopied(const StorePath & path)
+ 
+ void EvalState::ensureLazyPathsCopied(const NixStringContext & context)
+ {
++    store->flushPendingDerivations();
+     for (const auto & c : context)
+         if (auto * o = std::get_if<NixStringContextElem::Opaque>(&c.raw))
+             /* TODO: This could be done in parallel. */
+diff --git a/src/libstore-c/nix_api_store.cc b/src/libstore-c/nix_api_store.cc
+index b4eb9e345..e4de55adc 100644
+--- a/src/libstore-c/nix_api_store.cc
++++ b/src/libstore-c/nix_api_store.cc
+@@ -309,6 +309,7 @@ StorePath * nix_add_derivation(nix_c_context * context, Store * store, nix_deriv
+            back-compat for now. */
+         auto ret = nix::settings.readOnlyMode ? nix::computeStorePath(*store->ptr, derivation->drv)
+                                               : store->ptr->writeDerivation(derivation->drv, nix::NoRepair);
++        store->ptr->flushPendingDerivations();
+ 
+         return new StorePath{ret};
+     }
+diff --git a/src/libstore/derivations.cc b/src/libstore/derivations.cc
+index ddc01f3c6..9cb2e6c1e 100644
+--- a/src/libstore/derivations.cc
++++ b/src/libstore/derivations.cc
+@@ -90,40 +90,33 @@ bool Derivation<Inputs, Out>::isBuiltin() const
+ 
+ } // namespace derivation
+ 
+-static auto infoForDerivation(const StoreDirConfig & store, const Derivation & drv)
++PreparedDerivation prepareDerivation(const StoreDirConfig & store, const Derivation & drv)
+ {
+     StorePathSet references;
+     for (const auto & input : drv.inputs)
+         references.insert(input.getBaseStorePath());
+-    /* Note that the outputs of a derivation are *not* references
+-       (that can be missing (of course) and should not necessarily be
+-       held during a garbage collection). */
+     auto suffix = std::string(drv.name) + drvExtension;
+     auto contents = unparse(drv, store);
+     auto hash = hashString(HashAlgorithm::SHA256, contents);
+     auto ca = TextInfo{.hash = hash, .references = references};
+-    return std::tuple{
+-        suffix,
+-        contents,
+-        references,
+-        store.makeFixedOutputPathFromCA(suffix, ca),
++    auto path = store.makeFixedOutputPathFromCA(suffix, ca);
++    return PreparedDerivation{
++        .suffix = std::move(suffix),
++        .contents = std::move(contents),
++        .references = std::move(references),
++        .path = std::move(path),
+     };
+ }
+ 
+ StorePath computeStorePath(const StoreDirConfig & store, const Derivation & drv)
+ {
+-    auto [_suffix, _contents, _references, path] = infoForDerivation(store, drv);
+-    return path;
++    return prepareDerivation(store, drv).path;
+ }
+ 
+ StorePath Store::writeDerivation(const Derivation & drv, RepairFlag repair)
+ {
+-    auto [suffix, contents, references, path] = infoForDerivation(*this, drv);
++    auto [suffix, contents, references, path] = prepareDerivation(*this, drv);
+ 
+-    /* In case the derivation is already valid, we bail out early since that's
+-       faster. But we need to make sure that the derivation has a corresponding
+-       temproot. It is added by the remote in addToStoreFromDump, but we'd like
+-       to avoid sending a lot of drv contents to the daemon. */
+     if (addTempRootAndIsValidPath(path) && !repair)
+         return path;
+ 
+diff --git a/src/libstore/include/nix/store/derivations.hh b/src/libstore/include/nix/store/derivations.hh
+index d0e0feae7..b92889487 100644
+--- a/src/libstore/include/nix/store/derivations.hh
++++ b/src/libstore/include/nix/store/derivations.hh
+@@ -438,6 +438,16 @@ using Derivation = derivation::Full;
+  *
+  * This is a pure computation based on the derivation content and store directory.
+  */
++struct PreparedDerivation
++{
++    std::string suffix;
++    std::string contents;
++    StorePathSet references;
++    StorePath path;
++};
++
++PreparedDerivation prepareDerivation(const StoreDirConfig & store, const Derivation & drv);
++
+ StorePath computeStorePath(const StoreDirConfig & store, const Derivation & drv);
+ 
+ /**
+diff --git a/src/libstore/include/nix/store/remote-store.hh b/src/libstore/include/nix/store/remote-store.hh
+index 935ba5685..5606c674e 100644
+--- a/src/libstore/include/nix/store/remote-store.hh
++++ b/src/libstore/include/nix/store/remote-store.hh
+@@ -70,6 +70,8 @@ public:
+ 
+     RemoteStore(const Config & config);
+ 
++    ~RemoteStore() override;
++
+     /* Implementations of abstract store API methods. */
+ 
+     bool isValidPathUncached(const StorePath & path) override;
+@@ -133,6 +135,8 @@ public:
+ 
+     bool addTempRootAndIsValidPath(const StorePath & path) override;
+ 
++    StorePath writeDerivation(const Derivation & drv, RepairFlag repair = NoRepair) override;
++
+     Roots findRoots(bool censor) override;
+ 
+     void collectGarbage(const GCOptions & options, GCResults & results) override;
+@@ -215,6 +219,8 @@ private:
+     Sync<std::set<Descriptor>> connectionFds;
+ 
+     friend struct RemoteBuilder;
++    friend void flushPendingDerivationsForStore(RemoteStore &, const StorePath *);
++    friend void flushPendingDerivationsForStoreSet(RemoteStore &, const StorePathSet &);
+ };
+ 
+ } // namespace nix
+diff --git a/src/libstore/include/nix/store/store-api.hh b/src/libstore/include/nix/store/store-api.hh
+index 162689108..489a2f342 100644
+--- a/src/libstore/include/nix/store/store-api.hh
++++ b/src/libstore/include/nix/store/store-api.hh
+@@ -923,6 +923,8 @@ public:
+      */
+     virtual StorePath writeDerivation(const Derivation & drv, RepairFlag repair = NoRepair);
+ 
++    void flushPendingDerivations();
++
+     /**
+      * Read a derivation (which must already be valid).
+      */
+diff --git a/src/libstore/remote-store.cc b/src/libstore/remote-store.cc
+index 6dc5bbae8..074fcab2d 100644
+--- a/src/libstore/remote-store.cc
++++ b/src/libstore/remote-store.cc
+@@ -24,8 +24,12 @@
+ #include "nix/util/socket.hh"
+ #include "nix/util/system-error.hh"
+ 
+-#include <variant>
++#include <atomic>
++#include <map>
++#include <mutex>
+ #include <utility>
++#include <variant>
++#include <vector>
+ 
+ #ifndef _WIN32
+ #  include <sys/socket.h>
+@@ -37,6 +41,89 @@ namespace nix {
+ 
+ void RemoteStoreConfig::anchor() {}
+ 
++namespace {
++
++struct PendingDerivation
++{
++    StorePath path;
++    std::string suffix;
++    std::string contents;
++    StorePathSet references;
++};
++
++struct PendingDerivationsState
++{
++    std::vector<PendingDerivation> queue;
++    StorePathSet queuedPaths;
++    size_t queuedBytes = 0;
++};
++
++struct RemoteStorePending
++{
++    RemoteStore * owner;
++    Sync<PendingDerivationsState> state;
++    std::mutex flushMutex;
++    std::atomic<bool> hasPending{false};
++};
++
++std::atomic<size_t> totalPendingStores{0};
++std::atomic<size_t> pendingMapEntries{0};
++Sync<std::map<const Store *, std::shared_ptr<RemoteStorePending>>> pendingDerivationsMap;
++
++std::shared_ptr<RemoteStorePending> getOrCreatePending(RemoteStore * store)
++{
++    auto map(pendingDerivationsMap.lock());
++    auto it = map->find(store);
++    if (it != map->end())
++        return it->second;
++    auto entry = std::make_shared<RemoteStorePending>();
++    entry->owner = store;
++    map->emplace(store, entry);
++    pendingMapEntries.fetch_add(1, std::memory_order_release);
++    return entry;
++}
++
++std::shared_ptr<RemoteStorePending> findPending(const Store * store)
++{
++    if (totalPendingStores.load(std::memory_order_acquire) == 0)
++        return nullptr;
++    auto map(pendingDerivationsMap.lock());
++    auto it = map->find(store);
++    return it != map->end() ? it->second : nullptr;
++}
++
++void erasePending(const Store * store)
++{
++    if (pendingMapEntries.load(std::memory_order_acquire) == 0)
++        return;
++    std::shared_ptr<RemoteStorePending> removed;
++    {
++        auto map(pendingDerivationsMap.lock());
++        auto it = map->find(store);
++        if (it == map->end())
++            return;
++        removed = std::move(it->second);
++        map->erase(it);
++        pendingMapEntries.fetch_sub(1, std::memory_order_release);
++    }
++    if (removed->hasPending.exchange(false, std::memory_order_acq_rel))
++        totalPendingStores.fetch_sub(1, std::memory_order_release);
++}
++
++} // namespace
++
++void flushPendingDerivationsForStore(RemoteStore & store, const StorePath * onlyIfPath);
++void flushPendingDerivationsForStoreSet(RemoteStore & store, const StorePathSet & onlyIfPaths);
++
++RemoteStore::~RemoteStore()
++{
++    try {
++        flushPendingDerivations();
++    } catch (...) {
++    }
++    erasePending(this);
++}
++
+ /* TODO: Separate these store types into different files, give them better names */
+ RemoteStore::RemoteStore(const Config & config)
+     : Store{config}
+@@ -179,6 +266,8 @@ void RemoteStore::ConnectionHandle::processStderr(Sink * sink, Source * source,
+ 
+ RemoteStore::ConnectionHandle RemoteStore::getConnection()
+ {
++    if (totalPendingStores.load(std::memory_order_acquire) != 0)
++        flushPendingDerivationsForStore(*this, nullptr);
+     return ConnectionHandle(connections->get());
+ }
+ 
+@@ -189,7 +278,8 @@ void RemoteStore::setOptions()
+ 
+ bool RemoteStore::isValidPathUncached(const StorePath & path)
+ {
+-    auto conn(getConnection());
++    flushPendingDerivationsForStore(*this, &path);
++    auto conn = ConnectionHandle(connections->get());
+     auto pinned = conn->tempRootsPinned.get(path);
+     if (pinned && *pinned)
+         return true;
+@@ -204,7 +294,8 @@ bool RemoteStore::isValidPathUncached(const StorePath & path)
+ 
+ StorePathSet RemoteStore::queryValidPaths(const StorePathSet & paths, SubstituteFlag maybeSubstitute)
+ {
+-    auto conn(getConnection());
++    flushPendingDerivationsForStoreSet(*this, paths);
++    auto conn = ConnectionHandle(connections->get());
+     return conn->queryValidPaths(*this, &conn.daemonException, paths, maybeSubstitute);
+ }
+ 
+@@ -255,8 +346,9 @@ void RemoteStore::queryPathInfoUncached(
+     const StorePath & path, Callback<std::shared_ptr<const ValidPathInfo>> callback) noexcept
+ {
+     try {
++        flushPendingDerivationsForStore(*this, &path);
+         auto info = ({
+-            auto conn(getConnection());
++            auto conn = ConnectionHandle(connections->get());
+             conn->queryPathInfo(*this, &conn.daemonException, path);
+         });
+         if (!info)
+@@ -350,7 +442,11 @@ ref<const ValidPathInfo> RemoteStore::addCAToStore(
+     const StorePathSet & references,
+     RepairFlag repair)
+ {
+-    std::optional<ConnectionHandle> conn_(getConnection());
++    if (hasSuffix(name, drvExtension))
++        flushPendingDerivationsForStore(*this, nullptr);
++    else
++        flushPendingDerivationsForStoreSet(*this, references);
++    std::optional<ConnectionHandle> conn_(ConnectionHandle(connections->get()));
+     auto & conn = *conn_;
+ 
+     if (conn->protoVersion >= WorkerProto::Version{.number = {1, 25}}) {
+@@ -367,8 +463,7 @@ ref<const ValidPathInfo> RemoteStore::addCAToStore(
+         }
+ 
+         auto res = make_ref<ValidPathInfo>(WorkerProto::Serialise<ValidPathInfo>::read(*this, *conn));
+-        /* The remote has already temprooted the path for us. */
+-        conn->tempRootsPinned.upsert(res->path, {});
++        conn->tempRootsPinned.upsert(res->path, true);
+         return res;
+     } else {
+         if (repair)
+@@ -469,8 +564,7 @@ void RemoteStore::addToStore(const ValidPathInfo & info, Source & source, Repair
+         conn.processStderr(0, nullptr);
+     }
+ 
+-    /* If the calls above succeeded, the remote has registered the path as a temproot for us. */
+-    conn->tempRootsPinned.upsert(info.path, {});
++    conn->tempRootsPinned.upsert(info.path, true);
+ }
+ 
+ void RemoteStore::addMultipleToStore(
+@@ -515,9 +609,8 @@ void RemoteStore::addMultipleToStore(
+ 
+     conn->to << WorkerProto::Op::AddMultipleToStore << repair << !checkSigs;
+     conn.withFramedSink([&](Sink & sink) { source->drainInto(sink); });
+-    /* The remote has pinned the paths for us if the call above succeeded. */
+     for (const auto & path : processedPaths)
+-        conn->tempRootsPinned.upsert(path, {});
++        conn->tempRootsPinned.upsert(path, true);
+ }
+ 
+ void RemoteStore::registerDrvOutputUnchecked(const Realisation & info)
+@@ -770,7 +863,8 @@ void RemoteStore::addTempRoots(const StorePathSet & paths)
+     if (paths.empty())
+         return;
+ 
+-    auto conn(getConnection());
++    flushPendingDerivationsForStoreSet(*this, paths);
++    auto conn = ConnectionHandle(connections->get());
+ 
+     if (conn->protoVersion.features.contains(WorkerProto::featureAddTempRoots)) {
+         StorePathSet newPaths;
+@@ -795,7 +889,8 @@ void RemoteStore::addTempRoots(const StorePathSet & paths)
+ void RemoteStore::addTempRoot(const StorePath & path)
+ {
+     /* Unlike the best-effort-implemented addTempRoots, addTempRoot is always supported. */
+-    auto conn(getConnection());
++    flushPendingDerivationsForStore(*this, &path);
++    auto conn = ConnectionHandle(connections->get());
+     if (conn->tempRootsPinned.get(path))
+         return;
+     conn->addTempRoot(*this, &conn.daemonException, path);
+@@ -805,7 +900,8 @@ void RemoteStore::addTempRoot(const StorePath & path)
+ bool RemoteStore::addTempRootAndIsValidPath(const StorePath & path)
+ {
+     {
+-        auto conn(getConnection());
++        flushPendingDerivationsForStore(*this, &path);
++        auto conn = ConnectionHandle(connections->get());
+         auto pinned = conn->tempRootsPinned.get(path);
+         if (!pinned) {
+             try {
+@@ -829,6 +925,217 @@ bool RemoteStore::addTempRootAndIsValidPath(const StorePath & path)
+     return isValidPath(path);
+ }
+ 
++StorePath RemoteStore::writeDerivation(const Derivation & drv, RepairFlag repair)
++{
++    if (repair) {
++        flushPendingDerivationsForStore(*this, nullptr);
++        return Store::writeDerivation(drv, repair);
++    }
++
++    auto [suffix, contents, references, path] = prepareDerivation(*this, drv);
++
++    auto pending = getOrCreatePending(this);
++    bool shouldFlush = false;
++    {
++        auto state(pending->state.lock());
++        if (state->queuedPaths.contains(path))
++            return path;
++        state->queuedPaths.insert(path);
++        state->queuedBytes += contents.size();
++        state->queue.push_back(PendingDerivation{
++            .path = path,
++            .suffix = std::move(suffix),
++            .contents = std::move(contents),
++            .references = std::move(references),
++        });
++        if (!pending->hasPending.exchange(true, std::memory_order_acq_rel))
++            totalPendingStores.fetch_add(1, std::memory_order_release);
++        shouldFlush = state->queue.size() >= 512 || state->queuedBytes >= 4 * 1024 * 1024;
++    }
++
++    if (shouldFlush)
++        flushPendingDerivationsForStore(*this, nullptr);
++
++    return path;
++}
++
++void flushPendingDerivationsForStoreSet(RemoteStore & store, const StorePathSet & onlyIfPaths)
++{
++    if (onlyIfPaths.empty() || totalPendingStores.load(std::memory_order_acquire) == 0)
++        return;
++
++    bool anyDrv = false;
++    for (const auto & p : onlyIfPaths)
++        if (p.isDerivation()) {
++            anyDrv = true;
++            break;
++        }
++    if (!anyDrv)
++        return;
++
++    auto pending = findPending(&store);
++    if (!pending || !pending->hasPending.load(std::memory_order_acquire))
++        return;
++
++    {
++        auto state(pending->state.lock());
++        bool found = false;
++        for (const auto & p : onlyIfPaths)
++            if (p.isDerivation() && state->queuedPaths.contains(p)) {
++                found = true;
++                break;
++            }
++        if (!found)
++            return;
++    }
++
++    flushPendingDerivationsForStore(store, nullptr);
++}
++
++void flushPendingDerivationsForStore(RemoteStore & store, const StorePath * onlyIfPath)
++{
++    static thread_local bool flushing = false;
++    if (flushing)
++        return;
++
++    if (onlyIfPath && !onlyIfPath->isDerivation())
++        return;
++
++    if (totalPendingStores.load(std::memory_order_acquire) == 0)
++        return;
++
++    auto pending = findPending(&store);
++    if (!pending || !pending->hasPending.load(std::memory_order_acquire))
++        return;
++
++    if (onlyIfPath) {
++        auto state(pending->state.lock());
++        if (!state->queuedPaths.contains(*onlyIfPath))
++            return;
++    }
++
++    std::lock_guard<std::mutex> flushLock(pending->flushMutex);
++    flushing = true;
++    Finally resetFlushing([&]() { flushing = false; });
++
++    while (true) {
++        std::vector<PendingDerivation> batch;
++        {
++            auto state(pending->state.lock());
++            if (state->queue.empty()) {
++                if (pending->hasPending.exchange(false, std::memory_order_acq_rel))
++                    totalPendingStores.fetch_sub(1, std::memory_order_release);
++                break;
++            }
++            batch = std::move(state->queue);
++            state->queue.clear();
++            state->queuedBytes = 0;
++        }
++
++        Finally cleanupBatch([&]() {
++            auto state(pending->state.lock());
++            for (const auto & item : batch)
++                state->queuedPaths.erase(item.path);
++            if (state->queue.empty() && pending->hasPending.exchange(false, std::memory_order_acq_rel))
++                totalPendingStores.fetch_sub(1, std::memory_order_release);
++        });
++
++        StorePathSet toCheck;
++        StorePathSet valid;
++        {
++            auto conn = RemoteStore::ConnectionHandle(store.connections->get());
++            for (auto & item : batch) {
++                auto pinned = conn->tempRootsPinned.get(item.path);
++                if (!pinned || !*pinned)
++                    toCheck.insert(item.path);
++            }
++
++            if (!toCheck.empty()) {
++                try {
++                    if (conn->protoVersion.features.contains(WorkerProto::featureSubmitOutput)) {
++                        std::vector<StorePath> paths(toCheck.begin(), toCheck.end());
++                        constexpr size_t chunkSize = 64;
++                        for (size_t i = 0; i < paths.size(); i += chunkSize) {
++                            size_t end = std::min(i + chunkSize, paths.size());
++                            for (size_t j = i; j < end; ++j) {
++                                conn->to << WorkerProto::Op::AddTempRoot << store.printStorePath(paths[j]);
++                                conn->to << WorkerProto::Op::IsValidPath;
++                                WorkerProto::write(store, *conn, paths[j]);
++                            }
++                            for (size_t j = i; j < end; ++j) {
++                                conn.processStderr();
++                                readInt(conn->from);
++                                conn.processStderr();
++                                if (readInt(conn->from))
++                                    valid.insert(paths[j]);
++                            }
++                        }
++                    } else if (conn->protoVersion.features.contains(WorkerProto::featureAddTempRoots)) {
++                        conn->to << WorkerProto::Op::AddTempRoots;
++                        WorkerProto::write(store, *conn, toCheck);
++                        conn->to << WorkerProto::Op::QueryValidPaths;
++                        WorkerProto::write(store, *conn, toCheck);
++                        if (conn->protoVersion >= WorkerProto::Version{.number = {1, 27}})
++                            conn->to << NoSubstitute;
++                        conn.processStderr();
++                        readInt(conn->from);
++                        conn.processStderr();
++                        valid = WorkerProto::Serialise<StorePathSet>::read(store, *conn);
++                    } else {
++                        std::vector<StorePath> paths(toCheck.begin(), toCheck.end());
++                        constexpr size_t chunkSize = 64;
++                        for (size_t i = 0; i < paths.size(); i += chunkSize) {
++                            size_t end = std::min(i + chunkSize, paths.size());
++                            for (size_t j = i; j < end; ++j)
++                                conn->to << WorkerProto::Op::AddTempRoot << store.printStorePath(paths[j]);
++                            for (size_t j = i; j < end; ++j) {
++                                conn.processStderr();
++                                readInt(conn->from);
++                            }
++                        }
++                        conn->to << WorkerProto::Op::QueryValidPaths;
++                        WorkerProto::write(store, *conn, toCheck);
++                        if (conn->protoVersion >= WorkerProto::Version{.number = {1, 27}})
++                            conn->to << NoSubstitute;
++                        conn.processStderr();
++                        valid = WorkerProto::Serialise<StorePathSet>::read(store, *conn);
++                    }
++                    for (auto & p : toCheck)
++                        conn->tempRootsPinned.upsert(p, valid.contains(p));
++                } catch (...) {
++                    conn.daemonException = false;
++                    throw;
++                }
++            }
++        }
++
++        for (auto & item : batch) {
++            if (!toCheck.contains(item.path) || valid.contains(item.path))
++                continue;
++            StringSource s{item.contents};
++            auto path2 = store.addToStoreFromDump(
++                s,
++                item.suffix,
++                FileSerialisationMethod::Flat,
++                ContentAddressMethod::Raw::Text,
++                HashAlgorithm::SHA256,
++                item.references,
++                NoRepair);
++            assert(path2 == item.path);
++        }
++    }
++}
++
++void Store::flushPendingDerivations()
++{
++    if (totalPendingStores.load(std::memory_order_acquire) == 0)
++        return;
++    auto pending = findPending(this);
++    if (!pending || !pending->hasPending.load(std::memory_order_acquire))
++        return;
++    flushPendingDerivationsForStore(*pending->owner, nullptr);
++}
++
+ Roots RemoteStore::findRoots(bool censor)
+ {
+     auto conn(getConnection());
+diff --git a/src/libstore/store-api.cc b/src/libstore/store-api.cc
+index a6e88da84..7990727b5 100644
+--- a/src/libstore/store-api.cc
++++ b/src/libstore/store-api.cc
+@@ -1259,11 +1259,13 @@ std::optional<StorePath> Store::getBuildDerivationPath(const StorePath & path)
+ 
+ Derivation Store::readDerivation(const StorePath & drvPath)
+ {
++    flushPendingDerivations();
+     return readDerivationCommon(*this, drvPath, true);
+ }
+ 
+ Derivation Store::readInvalidDerivation(const StorePath & drvPath)
+ {
++    flushPendingDerivations();
+     return readDerivationCommon(*this, drvPath, false);
+ }
+ 
+diff --git a/src/nix/derivation-add.cc b/src/nix/derivation-add.cc
+index 3f888d81f..6911cddff 100644
+--- a/src/nix/derivation-add.cc
++++ b/src/nix/derivation-add.cc
+@@ -33,6 +33,7 @@ struct CmdAddDerivation : MixDryRun, StoreCommand
+ 
+         auto drvPath =
+             (dryRun || settings.readOnlyMode) ? computeStorePath(*store, drv) : store->writeDerivation(drv, NoRepair);
++        store->flushPendingDerivations();
+ 
+         logger->cout("%s", store->printStorePath(drvPath));
+     }
+diff --git a/src/nix/eval.cc b/src/nix/eval.cc
+index e9ee328d0..6eb450e97 100644
+--- a/src/nix/eval.cc
++++ b/src/nix/eval.cc
+@@ -138,15 +138,19 @@ struct CmdEval : MixJSON, InstallableValueCommand, MixReadOnlyOption
+         else if (raw) {
+             logger->stop();
+             auto string = state->coerceToString(noPos, *v, context, "while generating the eval command output");
++            state->store->flushPendingDerivations();
+             writeFull(getStandardOutput(), *string);
+         }
+ 
+         else if (json) {
+-            printJSON(printValueAsJSON(*state, true, *v, pos, context, false));
++            auto j = printValueAsJSON(*state, true, *v, pos, context, false);
++            state->store->flushPendingDerivations();
++            printJSON(j);
+         }
+ 
+         else {
+             ValuePrinter printer(*state, *v, PrintOptions{.force = true, .derivationPaths = true}, &context);
++            state->store->flushPendingDerivations();
+             logger->cout("%s", printer);
+         }
+ 
+diff --git a/src/nix/nix-instantiate/nix-instantiate.cc b/src/nix/nix-instantiate/nix-instantiate.cc
+index b180472c1..2227deee1 100644
+--- a/src/nix/nix-instantiate/nix-instantiate.cc
++++ b/src/nix/nix-instantiate/nix-instantiate.cc
+@@ -14,6 +14,7 @@
+ #include "man-pages.hh"
+ 
+ #include <iostream>
++#include <sstream>
+ 
+ namespace nix {
+ 
+@@ -53,21 +54,29 @@ void processExpr(
+                 vRes = v;
+             else
+                 state.autoCallFunction(autoArgs, v, vRes);
+-            if (output == okRaw)
+-                std::cout << *state.coerceToString(noPos, vRes, context, "while generating the nix-instantiate output");
+-            // We intentionally don't output a newline here. The default PS1 for Bash in NixOS starts with a newline
+-            // and other interactive shells like Zsh are smart enough to print a missing newline before the prompt.
+-            else if (output == okXML)
+-                printValueAsXML(state, strict, location, vRes, std::cout, context, noPos);
+-            else if (output == okJSON) {
+-                printValueAsJSON(state, strict, vRes, v.determinePos(noPos), std::cout, context);
+-                std::cout << std::endl;
++            if (output == okRaw) {
++                auto s = state.coerceToString(noPos, vRes, context, "while generating the nix-instantiate output");
++                state.store->flushPendingDerivations();
++                std::cout << *s;
++            }
++            else if (output == okXML) {
++                std::ostringstream xmlOut;
++                printValueAsXML(state, strict, location, vRes, xmlOut, context, noPos);
++                state.store->flushPendingDerivations();
++                std::cout << xmlOut.str();
++            } else if (output == okJSON) {
++                std::ostringstream jsonOut;
++                printValueAsJSON(state, strict, vRes, v.determinePos(noPos), jsonOut, context);
++                state.store->flushPendingDerivations();
++                std::cout << jsonOut.str() << std::endl;
+             } else {
+                 if (strict)
+                     state.forceValueDeep(vRes);
+                 std::set<const void *> seen;
+-                printAmbiguous(state, vRes, std::cout, &seen, &context);
+-                std::cout << std::endl;
++                std::ostringstream plainOut;
++                printAmbiguous(state, vRes, plainOut, &seen, &context);
++                state.store->flushPendingDerivations();
++                std::cout << plainOut.str() << std::endl;
+             }
+         } else {
+             PackageInfos drvs;
+@@ -91,6 +100,7 @@ void processExpr(
+                     if (store2)
+                         drvPathS = store2->addPermRoot(drvPath, rootName).string();
+                 }
++                state.store->flushPendingDerivations();
+                 std::cout << fmt("%s%s\n", drvPathS, (outputName != "out" ? "!" + outputName : ""));
+             }
+         }
+-- 
+2.56.1
+

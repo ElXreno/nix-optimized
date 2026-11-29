@@ -1,0 +1,32 @@
+From 348600ffbfaec0e7655408df8488d5697ff085db Mon Sep 17 00:00:00 2001
+From: ElXreno <elxreno@gmail.com>
+Date: Sun, 29 Nov 2026 22:08:35 +0300
+Subject: [PATCH] libfetchers: cache tarball-cache GitRepo per thread
+
+---
+ src/libfetchers/git-utils.cc | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/src/libfetchers/git-utils.cc b/src/libfetchers/git-utils.cc
+index 6a6b501e5..b29f9997b 100644
+--- a/src/libfetchers/git-utils.cc
++++ b/src/libfetchers/git-utils.cc
+@@ -1809,7 +1809,14 @@ static constexpr GitRepo::Options tarballCacheOptions{
+ 
+ ref<GitRepo> Settings::getTarballCache() const
+ {
+-    return GitRepo::openRepo(tarballCacheDir(), tarballCacheOptions);
++    auto dir = tarballCacheDir();
++    static thread_local std::filesystem::path cachedDir;
++    static thread_local std::shared_ptr<GitRepo> cachedRepo;
++    if (!cachedRepo || cachedDir != dir) {
++        cachedRepo = GitRepo::openRepo(dir, tarballCacheOptions);
++        cachedDir = dir;
++    }
++    return ref<GitRepo>(cachedRepo);
+ }
+ 
+ ref<GitRepoPool> Settings::getTarballWriterPool() const
+-- 
+2.56.1
+

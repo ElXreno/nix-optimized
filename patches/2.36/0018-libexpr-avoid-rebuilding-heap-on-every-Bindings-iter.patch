@@ -1,0 +1,217 @@
+From a2718b65c004d0750dac52fa4d95e45093ed29d8 Mon Sep 17 00:00:00 2001
+From: ElXreno <elxreno@gmail.com>
+Date: Sun, 29 Nov 2026 22:30:21 +0300
+Subject: [PATCH 18/18] libexpr: avoid rebuilding heap on every
+ Bindings::iterator step
+
+---
+ src/libexpr/include/nix/expr/attr-set.hh | 143 +++++++++++++----------
+ 1 file changed, 79 insertions(+), 64 deletions(-)
+
+diff --git a/src/libexpr/include/nix/expr/attr-set.hh b/src/libexpr/include/nix/expr/attr-set.hh
+index adbb91b85..f6a082ee4 100644
+--- a/src/libexpr/include/nix/expr/attr-set.hh
++++ b/src/libexpr/include/nix/expr/attr-set.hh
+@@ -192,39 +192,40 @@ public:
+ 
+         using QueueStorageType = boost::container::static_vector<BindingsCursor, maxLayers>;
+ 
+-        /**
+-         * Comparator implementing the override priority / name ordering
+-         * for BindingsCursor.
+-         */
+-        static constexpr auto comp = std::greater<BindingsCursor>();
+-
+-        /**
+-         * A priority queue used to implement an on-the-fly k-way merge.
+-         */
+         QueueStorageType cursorHeap;
+ 
+-        /**
+-         * The attribute the iterator currently points to.
+-         */
+         pointer current = nullptr;
+ 
+-        /**
+-         * Whether iterating over a single attribute and not a merge chain.
+-         */
+         bool doMerge = true;
+ 
+-        void push(BindingsCursor cursor) noexcept
++        static bool less(const BindingsCursor & a, const BindingsCursor & b) noexcept
+         {
+-            cursorHeap.push_back(cursor);
+-            std::ranges::make_heap(cursorHeap, comp);
++            auto an = a.current->name;
++            auto bn = b.current->name;
++            return an != bn ? an < bn : a.priority < b.priority;
+         }
+ 
+-        [[nodiscard]] BindingsCursor pop() noexcept
++        void siftDown(size_t i) noexcept
+         {
+-            std::ranges::pop_heap(cursorHeap, comp);
+-            auto cursor = cursorHeap.back();
+-            cursorHeap.pop_back();
+-            return cursor;
++            size_t n = cursorHeap.size();
++            size_t child = 2 * i + 1;
++            if (child >= n)
++                return;
++            if (child + 1 < n && less(cursorHeap[child + 1], cursorHeap[child]))
++                ++child;
++            if (!less(cursorHeap[child], cursorHeap[i]))
++                return;
++            BindingsCursor val = cursorHeap[i];
++            do {
++                cursorHeap[i] = cursorHeap[child];
++                i = child;
++                child = 2 * i + 1;
++                if (child >= n)
++                    break;
++                if (child + 1 < n && less(cursorHeap[child + 1], cursorHeap[child]))
++                    ++child;
++            } while (less(cursorHeap[child], val));
++            cursorHeap[i] = val;
+         }
+ 
+         iterator & finished() noexcept
+@@ -233,68 +234,68 @@ public:
+             return *this;
+         }
+ 
+-        void next(BindingsCursor cursor) noexcept
+-        {
+-            current = &cursor.get();
+-            cursor.increment();
+-
+-            if (!cursor.empty())
+-                push(cursor);
+-        }
+-
+-        std::optional<BindingsCursor> consumeAllUntilCurrentName() noexcept
++        void yieldRoot() noexcept
+         {
+-            auto cursor = pop();
+-            Symbol lastHandledName = current->name;
+-
+-            while (cursor->name <= lastHandledName) {
+-                cursor.consume(lastHandledName);
+-                if (!cursor.empty())
+-                    push(cursor);
+-
+-                if (cursorHeap.empty())
+-                    return std::nullopt;
+-
+-                cursor = pop();
++            auto & root = cursorHeap.front();
++            current = root.current;
++            root.increment();
++            if (root.empty()) {
++                if (cursorHeap.size() > 1) {
++                    root = cursorHeap.back();
++                    cursorHeap.pop_back();
++                    siftDown(0);
++                } else {
++                    cursorHeap.pop_back();
++                }
++            } else if (cursorHeap.size() == 1) {
++                doMerge = false;
++            } else {
++                siftDown(0);
+             }
+-
+-            return cursor;
+         }
+ 
+         explicit iterator(const Bindings & attrs) noexcept
+             : doMerge(attrs.baseLayer)
+         {
+-            auto pushBindings = [this, priority = unsigned{0}](const Bindings & layer) mutable {
+-                auto first = layer.attrs;
+-                push(
+-                    BindingsCursor{
+-                        .current = first,
+-                        .end = first + layer.numAttrs,
+-                        .priority = priority++,
+-                    });
+-            };
+-
+             if (!doMerge) {
+                 if (attrs.empty())
+                     return;
+ 
+                 current = attrs.attrs;
+-                pushBindings(attrs);
++                cursorHeap.push_back(BindingsCursor{
++                    .current = attrs.attrs,
++                    .end = attrs.attrs + attrs.numAttrs,
++                    .priority = 0,
++                });
+ 
+                 return;
+             }
+ 
++            uint32_t priority = 0;
+             const Bindings * layer = &attrs;
+             while (layer) {
+                 if (layer->numAttrs != 0)
+-                    pushBindings(*layer);
++                    cursorHeap.push_back(BindingsCursor{
++                        .current = layer->attrs,
++                        .end = layer->attrs + layer->numAttrs,
++                        .priority = priority++,
++                    });
+                 layer = layer->baseLayer;
+             }
+ 
+             if (cursorHeap.empty())
+                 return;
+ 
+-            next(pop());
++            if (cursorHeap.size() == 1) {
++                doMerge = false;
++                current = cursorHeap.front().current;
++                return;
++            }
++
++            for (size_t i = cursorHeap.size() / 2; i-- > 0;)
++                siftDown(i);
++
++            yieldRoot();
+         }
+ 
+     public:
+@@ -322,11 +323,25 @@ public:
+             if (cursorHeap.empty())
+                 return finished();
+ 
+-            auto cursor = consumeAllUntilCurrentName();
+-            if (!cursor)
+-                return finished();
++            Symbol lastHandledName = current->name;
++            while (cursorHeap.front()->name <= lastHandledName) {
++                auto & root = cursorHeap.front();
++                root.consume(lastHandledName);
++                if (root.empty()) {
++                    if (cursorHeap.size() > 1) {
++                        root = cursorHeap.back();
++                        cursorHeap.pop_back();
++                        siftDown(0);
++                    } else {
++                        cursorHeap.pop_back();
++                        return finished();
++                    }
++                } else {
++                    siftDown(0);
++                }
++            }
+ 
+-            next(*cursor);
++            yieldRoot();
+             return *this;
+         }
+ 
+-- 
+2.56.1
+
